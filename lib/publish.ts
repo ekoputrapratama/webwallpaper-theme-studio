@@ -1,9 +1,10 @@
-import { getFirestore, FieldValue } from 'firebase-admin/firestore';
-import { getStorage } from 'firebase-admin/storage';
-import { adminStorageBucketName, getAdminApp, isFirebaseAdminConfigured } from './firebase-admin';
+import { THEMES_BUCKET } from './supabase/config';
+import { getAdminSupabase, isSupabaseAdminConfigured } from './supabase/server';
 import { slugify, type ThemeMeta } from './themes';
 
-export const WEBKIT_FIRESTORE_DB = 'webkit-wallpaper';
+// Published themes go to the same Supabase project as webkit-wallpaper-website:
+// a row in public.themes and two files in the public "themes" bucket, under the
+// publisher's own folder ({uid}/{slug}-{ts}/...).
 
 export type PublishInput = {
   uid: string;
@@ -17,12 +18,8 @@ export type PublishInput = {
 
 export type PublishResult = { id: string; wallpaperUrl: string; thumbnailUrl: string };
 
-function publicStorageUrl(bucket: string, storagePath: string): string {
-  return `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodeURIComponent(storagePath)}?alt=media`;
-}
-
-function storagePathFromUrl(url: string): string | null {
-  const m = /\/o\/([^?]+)/.exec(url || '');
+function storagePathFromPublicUrl(url: string): string | null {
+  const m = new RegExp(`/storage/v1/object/public/${THEMES_BUCKET}/([^?]+)`).exec(url || '');
   if (!m) return null;
   try {
     return decodeURIComponent(m[1]);
@@ -32,36 +29,34 @@ function storagePathFromUrl(url: string): string | null {
 }
 
 export async function publishTheme(input: PublishInput): Promise<PublishResult> {
-  if (!isFirebaseAdminConfigured()) {
-    throw new Error('Publishing requires the Firebase Admin SDK to be configured on the server.');
-  }
-  const bucketName = adminStorageBucketName();
-  if (!bucketName) {
-    throw new Error('Publishing requires NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET to be set.');
+  if (!isSupabaseAdminConfigured()) {
+    throw new Error('Publishing requires Supabase to be configured on the server (SUPABASE_SECRET_KEY).');
   }
 
-  const app = getAdminApp();
-  const db = getFirestore(app, WEBKIT_FIRESTORE_DB);
-  const bucket = getStorage(app).bucket(bucketName);
+  const supabase = getAdminSupabase();
+  const bucket = supabase.storage.from(THEMES_BUCKET);
 
-  let existingDocData: Record<string, unknown> | null = null;
+  let existing: { user_id: string; thumbnail_url: string | null } | null = null;
   if (input.themeId) {
-    const doc = await db.collection('wallpapers').doc(input.themeId).get();
-    if (doc.exists) {
-      const data = doc.data() || {};
-      if (data.uid && String(data.uid) !== input.uid) {
+    const { data, error } = await supabase
+      .from('themes')
+      .select('user_id, thumbnail_url')
+      .eq('id', input.themeId)
+      .maybeSingle();
+    if (error) throw new Error(`Could not read the published theme: ${error.message}`);
+    if (data) {
+      if (data.user_id && String(data.user_id) !== input.uid) {
         throw new Error('This published theme belongs to another account and cannot be updated.');
       }
-      existingDocData = data;
+      existing = data;
     }
   }
 
-  const defaultBase = `themes/${input.uid}/${slugify(input.meta.name)}-${Date.now()}`;
-  let base = defaultBase;
-
-  if (existingDocData) {
-    const thumbPath = storagePathFromUrl(String(existingDocData.thumbnail_url || ''));
-    if (thumbPath) {
+  let base = `${input.uid}/${slugify(input.meta.name)}-${Date.now()}`;
+  if (existing) {
+    const thumbPath = storagePathFromPublicUrl(String(existing.thumbnail_url || ''));
+    // Reuse the old folder only if it is the publisher's own.
+    if (thumbPath && thumbPath.startsWith(`${input.uid}/`)) {
       const slash = thumbPath.lastIndexOf('/');
       if (slash > 0) base = thumbPath.slice(0, slash);
     }
@@ -70,46 +65,53 @@ export async function publishTheme(input: PublishInput): Promise<PublishResult> 
   const thumbPath = `${base}/thumbnail.gif`;
   const zipPath = `${base}/wallpaper.zip`;
 
-  await bucket.file(thumbPath).save(input.thumbnail, {
-    resumable: false,
+  const up1 = await bucket.upload(thumbPath, input.thumbnail, {
+    upsert: true,
     contentType: 'image/gif',
-    metadata: { cacheControl: 'public, max-age=31536000' },
+    cacheControl: '31536000',
   });
-  await bucket.file(zipPath).save(input.zip, {
-    resumable: false,
+  if (up1.error) throw new Error(`Thumbnail upload failed: ${up1.error.message}`);
+  const up2 = await bucket.upload(zipPath, input.zip, {
+    upsert: true,
     contentType: 'application/zip',
-    metadata: { cacheControl: 'public, max-age=31536000' },
+    cacheControl: '31536000',
   });
+  if (up2.error) throw new Error(`Theme upload failed: ${up2.error.message}`);
+
+  // The files are cached for a year, so a version query makes an updated
+  // theme show its new files straight away.
+  const v = `?v=${Date.now()}`;
+  const thumbnailUrl = bucket.getPublicUrl(thumbPath).data.publicUrl + v;
+  const wallpaperUrl = bucket.getPublicUrl(zipPath).data.publicUrl + v;
 
   const themeData = {
-    name: input.meta.name,
-    description: input.meta.description,
-    author: input.meta.author,
-    uid: input.uid,
-    thumbnail_url: publicStorageUrl(bucketName, thumbPath),
-    wallpaper_url: publicStorageUrl(bucketName, zipPath),
+    // Same limits as the themes table's checks.
+    name: (input.meta.name || '').trim().slice(0, 100) || 'Untitled',
+    description: (input.meta.description || '').slice(0, 1000),
+    author: (input.meta.author || '').trim().slice(0, 100) || 'Anonymous',
+    user_id: input.uid,
+    thumbnail_url: thumbnailUrl,
+    wallpaper_url: wallpaperUrl,
     type: 'theme',
-    tags: Array.isArray(input.tags) ? input.tags : [],
+    tags: Array.isArray(input.tags) ? input.tags.slice(0, 20) : [],
     donation_url: input.donationUrl || '',
-    updated_at: FieldValue.serverTimestamp(),
+    updated_at: new Date().toISOString(),
   };
 
   let id: string;
-  if (existingDocData && input.themeId) {
-    await db.collection('wallpapers').doc(input.themeId).set(themeData, { merge: true });
+  if (existing && input.themeId) {
+    const { error } = await supabase
+      .from('themes')
+      .update(themeData)
+      .eq('id', input.themeId)
+      .eq('user_id', input.uid);
+    if (error) throw new Error(`Could not update the published theme: ${error.message}`);
     id = input.themeId;
   } else {
-    const added = await db.collection('wallpapers').add({
-      ...themeData,
-      downloads: 0,
-      created_at: FieldValue.serverTimestamp(),
-    });
-    id = added.id;
+    const { data, error } = await supabase.from('themes').insert(themeData).select('id').single();
+    if (error || !data) throw new Error(`Could not publish the theme: ${error?.message || 'no row'}`);
+    id = String(data.id);
   }
 
-  return {
-    id,
-    wallpaperUrl: publicStorageUrl(bucketName, zipPath),
-    thumbnailUrl: publicStorageUrl(bucketName, thumbPath),
-  };
+  return { id, wallpaperUrl, thumbnailUrl };
 }

@@ -3,7 +3,7 @@ import { createWriteStream } from 'node:fs';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { buildVideoTheme, tmpVideoPath } from '@/lib/themes';
-import { downloadUrlToFile, isFirebaseStorageConfigured, tmpFileNameFromUrl } from '@/lib/storage';
+import { downloadUrlToFile, isRemoteStorageConfigured, tmpFileNameFromUrl } from '@/lib/storage';
 import { createProjectFromDir, newProjectId, remoteEnabled, scratchProjectDir } from '@/lib/persist';
 import { getRequestUser } from '@/lib/auth';
 
@@ -54,7 +54,7 @@ export async function POST(request: Request) {
     let meta: VideoForm;
     let fileName = 'video.mp4';
 
-    if (isJson && isFirebaseStorageConfigured()) {
+    if (isJson && isRemoteStorageConfigured()) {
       const body = (await request.json().catch(() => ({}))) as {
         videoUrl?: string;
         name?: string;
@@ -76,7 +76,7 @@ export async function POST(request: Request) {
       if (!meta.name) return Response.json({ error: 'Project name is required' }, { status: 400 });
 
       tmpPath = tmpVideoPath(fileName);
-      await downloadUrlToFile(blobUrl, tmpPath);
+      await downloadUrlToFile(blobUrl, tmpPath, user.uid);
       step(`downloaded ${fileName}`);
     } else {
       const { meta: m, file } = await readForm(request);

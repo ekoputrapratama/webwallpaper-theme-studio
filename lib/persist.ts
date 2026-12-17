@@ -14,13 +14,13 @@ import {
   type ThemeMeta,
 } from "./themes";
 import {
-  isFirebaseStorageConfigured,
+  isRemoteStorageConfigured,
   storageDelete,
   storageList,
   storagePut,
   storageRead,
 } from "./storage";
-import { getDb, isFirebaseAdminConfigured } from "./firebase-admin";
+import { getAdminSupabase, isSupabaseAdminConfigured } from "./supabase/server";
 
 export type StoredProject = ThemeMeta & { uid: string | null };
 
@@ -29,7 +29,7 @@ export type ProjectFilePayload =
   | { kind: "stream"; stream: ReadableStream; size: number };
 
 export function remoteEnabled(): boolean {
-  return isFirebaseAdminConfigured() && isFirebaseStorageConfigured();
+  return isSupabaseAdminConfigured() && isRemoteStorageConfigured();
 }
 
 async function streamToBuffer(stream: Readable): Promise<Buffer> {
@@ -54,16 +54,16 @@ if (onVercel && !remote) {
   console.error(
     "[persist] DURABLE STORAGE IS OFF ON A VERCEL DEPLOYMENT. Projects are written to the ephemeral " +
       "/tmp filesystem and WILL BE LOST between function invocations. Set on Vercel (Production + " +
-      "Preview): FIREBASE_SERVICE_ACCOUNT_JSON (or FIREBASE_PROJECT_ID + FIREBASE_CLIENT_EMAIL + " +
-      "FIREBASE_PRIVATE_KEY) and NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET, then redeploy.",
+      "Preview): NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY and " +
+      "SUPABASE_SECRET_KEY, then redeploy.",
   );
 }
 
 export function assertDurableStorage(): void {
   if (onVercel && !remote) {
     throw new Error(
-      "Durable storage (Firestore + Storage) is not configured on this deployment. Set " +
-        "FIREBASE_SERVICE_ACCOUNT_JSON and NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET on Vercel, then redeploy.",
+      "Durable storage (Supabase) is not configured on this deployment. Set " +
+        "NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY and SUPABASE_SECRET_KEY on Vercel, then redeploy.",
     );
   }
 }
@@ -96,11 +96,71 @@ function shapeMeta(id: string, d: Record<string, unknown>): ThemeMeta {
   };
 }
 
+// Projects live in the Supabase "projects" table. Rows are converted to and
+// from the old Firestore document shape ({ uid, ...meta, files }) so the rest
+// of this module is unchanged.
+const PROJECTS = "projects";
+
+function projects() {
+  return getAdminSupabase().from(PROJECTS);
+}
+
+function rowToDoc(r: Record<string, unknown>): Record<string, unknown> {
+  return {
+    uid: r.user_id ?? null,
+    type: r.type,
+    name: r.name,
+    description: r.description,
+    author: r.author,
+    version: r.version,
+    thumbnail: r.thumbnail,
+    entry: r.entry,
+    video: r.video,
+    updatedAt: r.updated_at,
+    publishedThemeId: r.published_theme_id,
+    files: r.files,
+  };
+}
+
+function metaToRow(meta: Partial<ThemeMeta>): Record<string, unknown> {
+  const row: Record<string, unknown> = {};
+  if (meta.type !== undefined) row.type = meta.type;
+  if (meta.name !== undefined) row.name = meta.name;
+  if (meta.description !== undefined) row.description = meta.description;
+  if (meta.author !== undefined) row.author = meta.author;
+  if (meta.version !== undefined) row.version = meta.version;
+  if (meta.thumbnail !== undefined) row.thumbnail = meta.thumbnail;
+  if (meta.entry !== undefined) row.entry = meta.entry;
+  if (meta.video !== undefined) row.video = meta.video;
+  if (meta.updatedAt) row.updated_at = meta.updatedAt;
+  if (meta.publishedThemeId !== undefined) row.published_theme_id = meta.publishedThemeId;
+  return row;
+}
+
+function check<T>(res: { data: T; error: { message: string } | null }, what: string): T {
+  if (res.error) throw new Error(`Database ${what} failed: ${res.error.message}`);
+  return res.data;
+}
+
+async function upsertProject(
+  id: string,
+  uid: string | null,
+  meta: Partial<ThemeMeta>,
+  files?: Record<string, string>,
+): Promise<void> {
+  const row: Record<string, unknown> = { id, ...metaToRow(meta) };
+  if (uid) row.user_id = uid;
+  if (files) row.files = files;
+  check(await projects().upsert(row, { onConflict: "id" }), "save");
+}
+
 async function readDoc(id: string): Promise<Record<string, unknown> | null> {
   if (!isRemote()) return null;
-  const doc = await getDb().collection("projects").doc(id).get();
-  if (!doc.exists) return null;
-  return (doc.data() || {}) as Record<string, unknown>;
+  const data = check(
+    await projects().select("*").eq("id", id).maybeSingle(),
+    "read",
+  ) as Record<string, unknown> | null;
+  return data ? rowToDoc(data) : null;
 }
 
 function filesFromDoc(d: Record<string, unknown>): Record<string, string> {
@@ -115,17 +175,16 @@ function filesFromDoc(d: Record<string, unknown>): Record<string, string> {
 
 export async function projectExists(id: string): Promise<boolean> {
   if (isRemote()) {
-    const doc = await getDb().collection("projects").doc(id).get();
-    return doc.exists;
+    return (await readDoc(id)) !== null;
   }
   return fs.existsSync(projectDir(id));
 }
 
 export async function newProjectId(): Promise<string> {
   if (isRemote()) {
-    // Firestore's built-in auto document id — globally unique, never derived
-    // from the name, so two projects can never share an id.
-    return getDb().collection("projects").doc().id;
+    // Random id, never derived from the name, so two projects can never
+    // share an id. Same alphabet and length style as Firestore ids.
+    return crypto.randomBytes(15).toString("base64url").replace(/[-_]/g, "x").slice(0, 20);
   }
   let id = "";
   do {
@@ -138,14 +197,17 @@ export async function listProjects(
   uid: string | null,
 ): Promise<StoredProject[]> {
   if (isRemote()) {
-    const snap = await getDb()
-      .collection("projects")
-      .where("uid", "==", uid)
-      .get();
+    if (!uid) return [];
+    const rows = check(
+      await projects()
+        .select("id,user_id,type,name,description,author,version,thumbnail,entry,video,updated_at,published_theme_id")
+        .eq("user_id", uid),
+      "list",
+    ) as Record<string, unknown>[];
     const out: StoredProject[] = [];
-    for (const doc of snap.docs) {
-      const d = (doc.data() || {}) as Record<string, unknown>;
-      out.push({ ...shapeMeta(doc.id, d), uid: String(d.uid || "") });
+    for (const r of rows || []) {
+      const d = rowToDoc(r);
+      out.push({ ...shapeMeta(String(r.id), d), uid: String(d.uid || "") });
     }
     out.sort(
       (a, b) =>
@@ -241,8 +303,7 @@ export async function writeProject(
   if (isRemote()) {
     const d = await readDoc(id);
     const files = d ? filesFromDoc(d) : {};
-    const patch: Record<string, unknown> = { uid, ...meta, files };
-    await getDb().collection("projects").doc(id).set(patch, { merge: true });
+    await upsertProject(id, uid, meta, files);
     return;
   }
   fs.writeFileSync(
@@ -276,10 +337,7 @@ export async function createProjectFromDir(
   for (const b of blobs) {
     await storagePut(blobKey(id, b.name), b.data);
   }
-  await getDb()
-    .collection("projects")
-    .doc(id)
-    .set({ uid, ...meta, files });
+  await upsertProject(id, uid, meta, files);
 }
 
 export async function hydrateProjectDir(
@@ -319,7 +377,7 @@ export async function updateMeta(
       ...patch,
       updatedAt: new Date().toISOString(),
     };
-    await getDb().collection("projects").doc(id).update(meta);
+    check(await projects().update(metaToRow(meta)).eq("id", id), "update");
     return;
   }
   const dir = projectDir(id);
@@ -343,10 +401,7 @@ export async function writeTextFiles(
     if (!d || (uid && String(d.uid || "") !== uid))
       throw new Error("Project not found");
     const merged = { ...filesFromDoc(d), ...files };
-    await getDb()
-      .collection("projects")
-      .doc(id)
-      .set({ files: merged }, { merge: true });
+    check(await projects().update({ files: merged }).eq("id", id), "update");
     return;
   }
   const dir = projectDir(id);
@@ -398,10 +453,7 @@ export async function deleteProjectFile(
     const files = filesFromDoc(d);
     if (name in files) {
       delete files[name];
-      await getDb()
-        .collection("projects")
-        .doc(id)
-        .set({ files }, { merge: true });
+      check(await projects().update({ files }).eq("id", id), "update");
       return;
     }
     await storageDelete(blobKey(id, name));
@@ -424,7 +476,7 @@ export async function deleteProject(
     for (const b of objects) {
       await storageDelete(b.pathname);
     }
-    await getDb().collection("projects").doc(id).delete();
+    check(await projects().delete().eq("id", id), "delete");
     return;
   }
   const dir = projectDir(id);

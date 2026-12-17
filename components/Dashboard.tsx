@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { uploadVideoToStorage, MULTIPART_SAFE_LIMIT, type VideoUpload } from "@/lib/client-upload";
-import { signOutClient } from "@/lib/firebase";
+import { getBrowserSupabase } from "@/lib/supabase/browser";
 
 type Project = {
   id: string;
@@ -86,7 +86,7 @@ export default function Dashboard() {
   }, []);
 
   async function signOut() {
-    await signOutClient();
+    await getBrowserSupabase()?.auth.signOut().catch(() => {});
     await fetch("/api/auth/session", { method: "DELETE" }).catch(() => {});
     router.push("/login");
     router.refresh();

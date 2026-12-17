@@ -1,8 +1,7 @@
 import { getRequestUser } from '@/lib/auth';
 import { buildProjectZip, readProject, readProjectBlob, remoteEnabled, updateMeta } from '@/lib/persist';
-import { publishTheme, WEBKIT_FIRESTORE_DB } from '@/lib/publish';
-import { getFirestore } from 'firebase-admin/firestore';
-import { getAdminApp } from '@/lib/firebase-admin';
+import { publishTheme } from '@/lib/publish';
+import { getAdminSupabase } from '@/lib/supabase/server';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -21,15 +20,17 @@ export async function GET(request: Request) {
       return Response.json({ publishedThemeId: null });
     }
 
-    const doc = await getFirestore(getAdminApp(), WEBKIT_FIRESTORE_DB)
-      .collection('wallpapers')
-      .doc(st.publishedThemeId)
-      .get();
-    if (!doc.exists) return Response.json({ publishedThemeId: null });
-    const d = doc.data() || {};
+    const { data: d, error } = await getAdminSupabase()
+      .from('themes')
+      .select('tags, donation_url')
+      .eq('id', st.publishedThemeId)
+      .eq('user_id', user.uid)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!d) return Response.json({ publishedThemeId: null });
     return Response.json({
       publishedThemeId: st.publishedThemeId,
-      tags: Array.isArray(d.tags) ? d.tags.map((t) => String(t)) : [],
+      tags: Array.isArray(d.tags) ? d.tags.map((t: unknown) => String(t)) : [],
       donation_url: String(d.donation_url || ''),
     });
   } catch (err) {
@@ -48,7 +49,7 @@ export async function POST(request: Request) {
       return Response.json(
         {
           error:
-            'Publishing requires a signed-in Firebase user and Firebase Admin + Storage configured on the server (FIREBASE_SERVICE_ACCOUNT_JSON + NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET).',
+            'Publishing requires a signed-in user and Supabase configured on the server (NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY and SUPABASE_SECRET_KEY).',
         },
         { status: 400 }
       );

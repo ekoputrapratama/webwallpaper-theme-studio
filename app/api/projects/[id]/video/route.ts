@@ -4,7 +4,7 @@ import { createWriteStream } from 'node:fs';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { buildVideoTheme, tmpVideoPath, videoIndexHtml } from '@/lib/themes';
-import { downloadUrlToFile, isFirebaseStorageConfigured, tmpFileNameFromUrl } from '@/lib/storage';
+import { downloadUrlToFile, isRemoteStorageConfigured, tmpFileNameFromUrl } from '@/lib/storage';
 import {
   createProjectFromDir,
   hydrateProjectDir,
@@ -37,7 +37,7 @@ export async function POST(request: Request, ctx: RouteContext<'/api/projects/[i
     const contentType = request.headers.get('content-type') || '';
     const isJson = contentType.includes('application/json');
 
-    if (isJson && isFirebaseStorageConfigured()) {
+    if (isJson && isRemoteStorageConfigured()) {
       const body = (await request.json().catch(() => ({}))) as { videoUrl?: string };
       if (!body.videoUrl) {
         return Response.json({ error: 'Please upload a video file' }, { status: 400 });
@@ -45,7 +45,7 @@ export async function POST(request: Request, ctx: RouteContext<'/api/projects/[i
       blobUrl = body.videoUrl;
       const fileName = tmpFileNameFromUrl(blobUrl);
       tmpPath = tmpVideoPath(fileName);
-      await downloadUrlToFile(blobUrl, tmpPath);
+      await downloadUrlToFile(blobUrl, tmpPath, user.uid);
     } else {
       const form = await request.formData();
       const file = form.get('video');

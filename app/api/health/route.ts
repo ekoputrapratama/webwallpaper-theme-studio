@@ -1,7 +1,8 @@
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-import { isFirebaseAdminConfigured, adminStorageBucketName } from '@/lib/firebase-admin';
+import { isSupabaseConfigured } from '@/lib/supabase/config';
+import { isSupabaseAdminConfigured } from '@/lib/supabase/server';
 import { remoteEnabled } from '@/lib/persist';
 
 export async function GET() {
@@ -9,10 +10,10 @@ export async function GET() {
   return Response.json({
     ok: true,
     storage: {
-      mode: remoteEnabled() ? 'firestore+storage (durable)' : 'local /tmp (ephemeral)',
+      mode: remoteEnabled() ? 'supabase (durable)' : 'local /tmp (ephemeral)',
       onVercel,
-      firebaseAdminConfigured: isFirebaseAdminConfigured(),
-      storageBucketSet: Boolean(adminStorageBucketName()),
+      supabaseConfigured: isSupabaseConfigured(),
+      supabaseServerKeySet: isSupabaseAdminConfigured(),
     },
   });
 }

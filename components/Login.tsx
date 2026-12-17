@@ -2,12 +2,8 @@
 
 import { useState, type FormEvent } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import {
-  isFirebaseClientConfigured,
-  loginWithEmail,
-  loginWithGithub,
-  loginWithGoogle,
-} from "@/lib/firebase";
+import { isSupabaseConfigured } from "@/lib/supabase/config";
+import { getBrowserSupabase } from "@/lib/supabase/browser";
 
 function GoogleIcon() {
   return (
@@ -48,58 +44,121 @@ export default function Login() {
   const router = useRouter();
   const params = useSearchParams();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState(params.get("error") || "");
+  const [notice, setNotice] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  // mode=reset: the user came back from a password-reset email and is signed
+  // in; ask for the new password.
+  const resetting = params.get("mode") === "reset";
 
-  const configured = isFirebaseClientConfigured();
+  const configured = isSupabaseConfigured();
 
-  async function exchange(idToken: string | null) {
-    if (!idToken) {
-      setError("Sign-in returned no credentials.");
-      setBusy(false);
-      return;
-    }
-    try {
-      const res = await fetch("/api/auth/session", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ idToken }),
-      });
-      if (!res.ok) {
-        let msg = `Sign-in failed (HTTP ${res.status})`;
-        try {
-          const data = (await res.json()) as { error?: string };
-          if (data.error) msg = data.error;
-        } catch {
-          // response was not JSON; fall back to the status message
-        }
-        setError(msg);
-        setBusy(false);
-        return;
-      }
-      router.replace(params.get("next") || "/");
-      router.refresh();
-    } catch {
-      setError("Sign-in failed. Please try again.");
-      setBusy(false);
-    }
+  function nextPath(): string {
+    const n = params.get("next") || "/";
+    return n.startsWith("/") && !n.startsWith("//") ? n : "/";
   }
 
-  function withBusy(fn: () => Promise<string | null>) {
+  function fail(e: unknown) {
+    setBusy(false);
+    setError(e instanceof Error ? e.message : "Sign-in failed");
+  }
+
+  async function oauth(provider: "google" | "github") {
+    const supabase = getBrowserSupabase();
+    if (!supabase) return;
     setError("");
     setBusy(true);
-    fn()
-      .then(exchange)
-      .catch((e) => {
-        setBusy(false);
-        setError(e instanceof Error ? e.message : "Sign-in failed");
-      });
+    const redirectTo = `${window.location.origin}/auth/callback?next=${encodeURIComponent(nextPath())}`;
+    const { error: err } = await supabase.auth.signInWithOAuth({ provider, options: { redirectTo } });
+    // On success the browser leaves this page for the provider.
+    if (err) fail(err);
   }
 
-  function onEmail(e: FormEvent) {
+  async function onEmail(e: FormEvent) {
     e.preventDefault();
-    withBusy(() => loginWithEmail(email, password));
+    const supabase = getBrowserSupabase();
+    if (!supabase) return;
+    setError("");
+    setNotice("");
+    setBusy(true);
+    const { error: err } = await supabase.auth.signInWithPassword({ email, password });
+    if (err) {
+      fail(
+        err.code === "invalid_credentials"
+          ? new Error("Wrong email or password. If you used email sign-in before the move to the new server, use \u201cForgot password?\u201d once.")
+          : err
+      );
+      return;
+    }
+    router.replace(nextPath());
+    router.refresh();
+  }
+
+  async function onForgot() {
+    const supabase = getBrowserSupabase();
+    if (!supabase) return;
+    if (!email) {
+      setError("Enter your email first, then choose \u201cForgot password?\u201d.");
+      return;
+    }
+    setError("");
+    setBusy(true);
+    const redirectTo = `${window.location.origin}/auth/callback?next=${encodeURIComponent("/login?mode=reset")}`;
+    const { error: err } = await supabase.auth.resetPasswordForEmail(email, { redirectTo });
+    setBusy(false);
+    if (err) {
+      setError(err.message);
+      return;
+    }
+    setNotice("If that email has an account, a link to set a new password is on its way.");
+  }
+
+  async function onNewPassword(e: FormEvent) {
+    e.preventDefault();
+    const supabase = getBrowserSupabase();
+    if (!supabase) return;
+    setError("");
+    setBusy(true);
+    const { error: err } = await supabase.auth.updateUser({ password });
+    if (err) {
+      fail(err);
+      return;
+    }
+    router.replace("/");
+    router.refresh();
+  }
+
+  if (resetting) {
+    return (
+      <main className="login-screen">
+        <div className="login-card">
+          <h1 className="login-title">Set a new password</h1>
+          <form onSubmit={onNewPassword}>
+            <div className="login-fields">
+              <div className="field">
+                <label htmlFor="new-password">New password</label>
+                <input
+                  id="new-password"
+                  type="password"
+                  value={password}
+                  minLength={6}
+                  disabled={busy || !configured}
+                  onChange={(e) => setPassword(e.target.value)}
+                  autoComplete="new-password"
+                />
+              </div>
+            </div>
+            <div className="form-actions">
+              <button type="submit" className="btn btn-primary" disabled={busy || !configured || !password}>
+                {busy ? "Saving…" : "Save password"}
+              </button>
+            </div>
+          </form>
+          {error && <div className="login-error">{error}</div>}
+        </div>
+      </main>
+    );
   }
 
   return (
@@ -121,7 +180,7 @@ export default function Login() {
             type="button"
             className="btn btn-primary btn-block"
             disabled={busy || !configured}
-            onClick={() => withBusy(loginWithGoogle)}
+            onClick={() => oauth("google")}
           >
             <GoogleIcon />
             Continue with Google
@@ -130,7 +189,7 @@ export default function Login() {
             type="button"
             className="btn btn-block"
             disabled={busy || !configured}
-            onClick={() => withBusy(loginWithGithub)}
+            onClick={() => oauth("github")}
           >
             <GithubIcon />
             Continue with GitHub
@@ -168,15 +227,19 @@ export default function Login() {
             <button type="submit" className="btn btn-primary" disabled={busy || !configured}>
               {busy ? "Signing in…" : "Sign in"}
             </button>
+            <button type="button" className="btn" disabled={busy || !configured} onClick={onForgot}>
+              Forgot password?
+            </button>
           </div>
         </form>
 
         {error && <div className="login-error">{error}</div>}
+        {notice && <div className="login-note">{notice}</div>}
 
         {!configured && (
           <div className="login-note warn">
-            Firebase is not configured. Set the NEXT_PUBLIC_FIREBASE_* environment variables to
-            enable sign-in.
+            Supabase is not configured. Set NEXT_PUBLIC_SUPABASE_URL and
+            NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY to enable sign-in.
           </div>
         )}
       </div>

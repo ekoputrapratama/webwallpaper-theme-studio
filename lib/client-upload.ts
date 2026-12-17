@@ -1,91 +1,86 @@
 'use client';
 
-import { getDownloadURL, getStorage, ref, uploadBytesResumable } from 'firebase/storage';
-import { GoogleAuthProvider, signInWithPopup } from 'firebase/auth';
-import { getClientApp, getClientAuth } from '@/lib/firebase';
+import { STUDIO_BUCKET, SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from '@/lib/supabase/config';
+import { getBrowserSupabase } from '@/lib/supabase/browser';
 
+// kind 'blob': the video is already in storage; `url` holds its storage path
+// (uploads/{uid}/...), which the server downloads.
 export type VideoUpload =
   | { kind: 'blob'; url: string }
   | { kind: 'multipart'; file: File; reason?: string };
 
 export const MULTIPART_SAFE_LIMIT = 4 * 1024 * 1024;
 
-function errCode(err: unknown): string {
-  return typeof err === 'object' && err !== null && 'code' in err
-    ? String((err as { code?: unknown }).code || 'unknown')
-    : 'unknown';
+// Uploads with XMLHttpRequest so the editor can show progress
+// (supabase-js upload() has no progress callback).
+function putWithProgress(
+  path: string,
+  file: File,
+  accessToken: string,
+  onProgress: (percentage: number) => void
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const encoded = path.split('/').map(encodeURIComponent).join('/');
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${SUPABASE_URL}/storage/v1/object/${STUDIO_BUCKET}/${encoded}`);
+    xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
+    xhr.setRequestHeader('apikey', SUPABASE_PUBLISHABLE_KEY);
+    xhr.setRequestHeader('Content-Type', file.type || 'video/mp4');
+    xhr.setRequestHeader('x-upsert', 'false');
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress(Math.round((e.loaded / Math.max(e.total, 1)) * 100));
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      else {
+        let msg = `HTTP ${xhr.status}`;
+        try {
+          const body = JSON.parse(xhr.responseText) as { message?: string; error?: string };
+          msg = body.message || body.error || msg;
+        } catch {
+          // keep the status text
+        }
+        reject(new Error(msg));
+      }
+    };
+    xhr.onerror = () => reject(new Error('network error'));
+    xhr.send(file);
+  });
 }
 
 export async function uploadVideoToStorage(
   file: File,
   onProgress: (percentage: number) => void
 ): Promise<VideoUpload> {
-  const app = getClientApp();
-  if (!app) {
+  const supabase = getBrowserSupabase();
+  if (!supabase) {
     return {
       kind: 'multipart',
       file,
       reason:
-        'Firebase Storage is not configured in this build (missing NEXT_PUBLIC_FIREBASE_* env vars). Set them and redeploy so videos upload straight to storage.',
+        'Supabase is not configured in this build (missing NEXT_PUBLIC_SUPABASE_URL / NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY). Set them and redeploy so videos upload straight to storage.',
     };
   }
 
-  const auth = getClientAuth();
-  if (!auth) {
-    return { kind: 'multipart', file, reason: 'Firebase client SDK could not be initialized.' };
-  }
-
-  if (!auth.currentUser) {
-    try {
-      await auth.authStateReady();
-    } catch {
-      // ignore — authStateReady has no meaningful failure; currentUser is authoritative
-    }
-  }
-
-  if (!auth.currentUser) {
-    try {
-      await signInWithPopup(auth, new GoogleAuthProvider());
-    } catch (err) {
-      const code = errCode(err);
-      const reason =
-        code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request'
-          ? 'Sign-in was cancelled, so the video cannot be uploaded to cloud storage.'
-          : code === 'auth/unauthorized-domain'
-            ? `Firebase sign-in failed (auth/unauthorized-domain): this page (${window.location.origin}) is not in Firebase Auth → Settings → Authorized domains. Add it there, then retry.`
-            : `Firebase sign-in failed (${code}). Check that the Auth providers are enabled and that the auth domain is set.`;
-      return { kind: 'multipart', file, reason };
-    }
-  }
-
-  const currentUser = auth.currentUser;
-  if (!currentUser) {
-    return { kind: 'multipart', file, reason: 'Firebase sign-in did not complete.' };
+  const { data } = await supabase.auth.getSession();
+  const session = data.session;
+  if (!session) {
+    return { kind: 'multipart', file, reason: 'You are signed out, so the video cannot be uploaded to cloud storage. Sign in again and retry.' };
   }
 
   try {
-    const storage = getStorage(app);
-    const uid = currentUser.uid;
+    const uid = session.user.id;
     const ext = file.name.includes('.') ? `.${file.name.split('.').pop()}` : '.mp4';
     const storagePath = `uploads/${uid}/${Date.now()}-${Math.random().toString(36).slice(2, 10)}${ext}`;
-
-    const task = uploadBytesResumable(ref(storage, storagePath), file, {
-      contentType: file.type || 'video/mp4',
-    });
-    task.on('state_changed', (snap) => {
-      onProgress(Math.round((snap.bytesTransferred / Math.max(snap.totalBytes, 1)) * 100));
-    });
-
-    await task;
-    const url = await getDownloadURL(ref(storage, storagePath));
-    return { kind: 'blob', url };
+    await putWithProgress(storagePath, file, session.access_token, onProgress);
+    return { kind: 'blob', url: storagePath };
   } catch (err) {
-    const code = errCode(err);
-    console.warn(`[upload] Firebase Storage upload failed (${code}), falling back to direct upload.`, err);
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn(`[upload] Supabase Storage upload failed (${message}), falling back to direct upload.`, err);
     return {
       kind: 'multipart',
       file,
-      reason: `Firebase Storage upload failed (${code}). Check the storage rules (uploads/** must allow signed-in writes) and that the bucket in NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET exists.`,
+      reason: `Supabase Storage upload failed (${message}). Check that the "studio" bucket exists, that its upload policy is applied, and that the file is under the project's upload size limit.`,
     };
   }
 }
